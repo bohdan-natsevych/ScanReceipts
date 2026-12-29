@@ -81,6 +81,7 @@ from .database import Repository
 from .models import (
     AppSettings,
     CameraDescriptor,
+    DetectorState,
     FramePacket,
     ReceiptRecord,
     SessionRecord,
@@ -902,7 +903,7 @@ class ScanPage(QWidget):
 
     IDLE_COUNTER = "Receipts captured: 0"
     IDLE_STATE = "READY"
-    IDLE_DIAGNOSTICS = "Motion --  |  Sharpness --  |  Boundary --"
+    IDLE_DIAGNOSTICS = "Motion --  |  Sharpness --  |  Page --"
 
     def __init__(self, controller: SessionController, settings: AppSettings) -> None:
         super().__init__()
@@ -986,6 +987,7 @@ class ScanPage(QWidget):
         )
         self.combine_button.setEnabled(False)
         self.capture_dialog: QDialog | None = None
+        self._photos_announced = 0
         self.processor = ReceiptProcessor(controller.repository)
 
         controls = QHBoxLayout()
@@ -1570,11 +1572,17 @@ class ScanPage(QWidget):
         self.refresh_captures()
 
     def on_metrics(self, metrics) -> None:
-        self.state.setText(metrics.state.value)
+        captured = metrics.state is DetectorState.CAPTURED
+        self.state.setText(metrics.message if captured else metrics.state.value)
         self.diagnostics.setText(
-            f"Motion {metrics.motion:.3f}  |  Sharpness {metrics.sharpness:.0f}  |  "
-            f"Boundary {metrics.boundary_confidence:.2f}  |  Score {metrics.score:.2f}"
+            f"{metrics.message}  |  Motion {metrics.motion:.3f}  |  "
+            f"Sharpness {metrics.sharpness:.0f}  |  Page {metrics.page_share:.0%}"
         )
+        # The operator watches the desk, not the screen: the sound says the
+        # receipt may be taken away.
+        if metrics.photos > self._photos_announced:
+            QApplication.beep()
+        self._photos_announced = metrics.photos
 
     def prepare_resume(self, session_id: str) -> None:
         self._resume_session_id = session_id
@@ -2325,7 +2333,6 @@ class SessionsPage(QWidget):
                     self.processor.reprocess_auto(
                         receipt,
                         self.settings.output,
-                        self.settings.detection,
                     )
                 selected_ids = [receipt.id for receipt in receipts]
                 self.current_receipt = self.repository.get_receipt(current_id)
@@ -2903,19 +2910,16 @@ class SettingsPage(QWidget):
         self.combine_maximum.setValue(settings.combine_maximum)
         self.overlay = QCheckBox()
         self.overlay.setChecked(settings.debug_overlay)
-        self.buffer = QSpinBox()
-        self.buffer.setRange(10, 30)
-        self.buffer.setValue(settings.detection.buffer_seconds)
         self.stability = QDoubleSpinBox()
         self.stability.setRange(0.03, 2)
         self.stability.setDecimals(2)
         self.stability.setSingleStep(0.01)
         self.stability.setValue(settings.detection.stable_seconds)
         self.motion = QDoubleSpinBox()
-        self.motion.setRange(0.005, 0.5)
-        self.motion.setDecimals(3)
-        self.motion.setSingleStep(0.005)
-        self.motion.setValue(settings.detection.motion_threshold)
+        self.motion.setRange(0.02, 0.5)
+        self.motion.setDecimals(2)
+        self.motion.setSingleStep(0.01)
+        self.motion.setValue(settings.detection.motion_limit)
         self.capability_status = QLabel(
             "Camera controls are enabled after the selected device reports support."
         )
@@ -2973,9 +2977,8 @@ class SettingsPage(QWidget):
             ("In low light", self.low_light_mode),
             ("Maximum receipts per combined capture", self.combine_maximum),
             ("Diagnostics overlay", self.overlay),
-            ("Analysis buffer", self.buffer),
             ("Stable seconds", self.stability),
-            ("Motion threshold", self.motion),
+            ("Movement limit (share of the receipt)", self.motion),
             ("Reported camera capabilities", self.capability_status),
         ]
         entries.extend(
@@ -3030,9 +3033,8 @@ class SettingsPage(QWidget):
         values.low_light_mode = self.low_light_mode.currentData()
         values.combine_maximum = self.combine_maximum.value()
         values.debug_overlay = self.overlay.isChecked()
-        values.detection.buffer_seconds = self.buffer.value()
         values.detection.stable_seconds = self.stability.value()
-        values.detection.motion_threshold = self.motion.value()
+        values.detection.motion_limit = self.motion.value()
         values.camera_controls = {
             name: widget.value()
             for name, widget in self.control_widgets.items()

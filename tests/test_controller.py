@@ -124,20 +124,11 @@ class FakeLiveSource(FakeReplaySource):
         return False
 
 
-class ImmediateSettler:
-    def __init__(self, _source: FrameSource) -> None:
-        pass
-
-    def observe(self, _packet: FramePacket) -> bool:
-        return True
-
-
 def test_live_preview_and_metrics_arrive_before_session_stops(
     tmp_path: Path, monkeypatch
 ) -> None:
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr("scan_receipts.controller.ReceiptDetector", RecordingDetector)
-    monkeypatch.setattr("scan_receipts.workers.SceneSettler", ImmediateSettler)
+    monkeypatch.setattr("scan_receipts.controller.PageCapture", RecordingDetector)
     settings = default_settings()
     settings.receipt_root = str(tmp_path / "Receipts")
     settings.video_root = str(tmp_path / "Videos")
@@ -276,8 +267,7 @@ def test_manual_capture_reaches_the_receipt_folder_while_auto_capture_is_off(
     tmp_path: Path, monkeypatch
 ) -> None:
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr("scan_receipts.controller.ReceiptDetector", RecordingDetector)
-    monkeypatch.setattr("scan_receipts.workers.SceneSettler", ImmediateSettler)
+    monkeypatch.setattr("scan_receipts.controller.PageCapture", RecordingDetector)
     settings = default_settings()
     settings.receipt_root = str(tmp_path / "Receipts")
     settings.video_root = str(tmp_path / "Videos")
@@ -312,3 +302,33 @@ def test_manual_capture_reaches_the_receipt_folder_while_auto_capture_is_off(
     if controller.active:
         controller.stop()
         app.processEvents()
+
+
+class ReceiptInViewDetector(RecordingDetector):
+    def feed(self, packet: FramePacket):
+        super().feed(packet)
+        return DetectionMetrics(
+            timestamp=packet.timestamp,
+            state=DetectorState.CAPTURED,
+            paper_level=150.0,
+        ), None
+
+
+class LockableSource(FakeLiveSource):
+    def __init__(self) -> None:
+        super().__init__()
+        self.locks = 0
+
+    def lock_controls(self) -> None:
+        self.locks += 1
+
+    def read(self) -> FramePacket | None:
+        return super().read() if self.index < 40 else None
+
+
+def test_the_running_session_locks_the_camera_once_a_receipt_is_in_view() -> None:
+    source = LockableSource()
+
+    CaptureWorker(source, ReceiptInViewDetector(), False, None).run()
+
+    assert source.locks == 1

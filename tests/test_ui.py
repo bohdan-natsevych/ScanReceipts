@@ -39,7 +39,13 @@ from scan_receipts.diagnostics import (
     configure_logging,
     install_qt_message_handler,
 )
-from scan_receipts.models import CameraDescriptor, CaptureCandidate, FramePacket
+from scan_receipts.models import (
+    CameraDescriptor,
+    CaptureCandidate,
+    DetectionMetrics,
+    DetectorState,
+    FramePacket,
+)
 from scan_receipts.processing import ReceiptProcessor
 from scan_receipts.ui import (
     DuplicateDeckDialog,
@@ -81,7 +87,7 @@ def test_batch_rotation_keeps_selection_and_current_preview(
     for index in range(2):
         processor.save_candidate(
             session.id,
-            CaptureCandidate(index * 2.0, frame, corners, 0.95, 0.9, index),
+            CaptureCandidate(index * 2.0, frame, corners=corners),
             settings.output,
         )
 
@@ -152,7 +158,7 @@ def test_batch_rotation_keeps_selection_and_current_preview(
 
     processor.save_candidate(
         session.id,
-        CaptureCandidate(10.0, frame, corners, 0.95, 0.9, 10),
+        CaptureCandidate(10.0, frame, corners=corners),
         settings.output,
     )
     records = repository.list_receipts(session.id)
@@ -223,7 +229,7 @@ def saved_session(tmp_path: Path, captures: int = 2):
     for index in range(captures):
         processor.save_candidate(
             session.id,
-            CaptureCandidate(index * 2.0, frame, corners, 0.95, 0.9, index),
+            CaptureCandidate(index * 2.0, frame, corners=corners),
             settings.output,
         )
     return repository, session, settings
@@ -236,6 +242,25 @@ def scanning_page(qtbot, tmp_path: Path, monkeypatch, captures: int = 2):
     qtbot.addWidget(page)
     page.on_saved(repository.list_receipts(session.id)[-1])
     return page, repository, session
+
+
+def test_each_new_photo_sounds_once_and_the_page_says_what_happened(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    page, _repository, _session = scanning_page(qtbot, tmp_path, monkeypatch)
+    beeps: list[int] = []
+    monkeypatch.setattr(QApplication, "beep", lambda: beeps.append(1))
+    message = "Photo taken - the receipt runs off the left edge"
+
+    for photos in (0, 1, 1, 1, 2):
+        page.on_metrics(
+            DetectionMetrics(
+                state=DetectorState.CAPTURED, photos=photos, message=message
+            )
+        )
+
+    assert len(beeps) == 2
+    assert page.state.text() == message
 
 
 def test_capture_strip_lists_saved_receipts_newest_first(

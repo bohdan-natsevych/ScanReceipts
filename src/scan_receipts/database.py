@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import closing, contextmanager
+from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -78,7 +79,6 @@ class Repository:
                     original_path TEXT NOT NULL,
                     processed_path TEXT NOT NULL,
                     edit_json TEXT NOT NULL DEFAULT '{}',
-                    content_hash TEXT NOT NULL DEFAULT '',
                     duplicate_group TEXT,
                     quality_flag TEXT,
                     review_flag INTEGER NOT NULL DEFAULT 0,
@@ -308,7 +308,6 @@ class Repository:
         captured_at: float,
         processed_path: Path,
         original_path: Path,
-        content_hash: int,
         edit_json: str = "{}",
         duplicate_group: str | None = None,
         quality_flag: str | None = None,
@@ -317,9 +316,9 @@ class Repository:
             cursor = db.execute(
                 """INSERT INTO receipts
                    (session_id, sequence, captured_at, filename, original_path,
-                    processed_path, edit_json, content_hash, duplicate_group,
+                    processed_path, edit_json, duplicate_group,
                     quality_flag)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     sequence,
@@ -328,7 +327,6 @@ class Repository:
                     str(original_path),
                     str(processed_path),
                     edit_json,
-                    f"{content_hash:016x}",
                     duplicate_group,
                     quality_flag,
                 ),
@@ -358,7 +356,8 @@ class Repository:
 
     @staticmethod
     def _receipt(row: sqlite3.Row) -> ReceiptRecord:
-        values = dict(row)
+        # The table can hold columns the app no longer uses.
+        values = {field.name: row[field.name] for field in fields(ReceiptRecord)}
         values["deleted"] = bool(values["deleted"])
         values["review_flag"] = bool(values["review_flag"])
         return ReceiptRecord(**values)

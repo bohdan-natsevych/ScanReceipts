@@ -26,7 +26,7 @@ def main() -> None:
     parser.add_argument(
         "--viewport",
         action="store_true",
-        help="crop the letterboxing the detector also strips",
+        help="crop black letterboxing",
     )
     args = parser.parse_args()
 
@@ -38,7 +38,7 @@ def main() -> None:
             continue
         image = frame.image
         if args.viewport:
-            from scan_receipts.detection import active_viewport
+            from scan_receipts.outline import active_viewport
 
             x, y, width, height = active_viewport(image)
             image = image[y : y + height, x : x + width]

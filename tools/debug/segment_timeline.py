@@ -27,7 +27,7 @@ WORK_WIDTH = 160
 
 def viewport_of(root) -> tuple[int, int, int, int]:
     """Letterbox bounds, taken from the brightest frame in the first few seconds."""
-    from scan_receipts.detection import active_viewport
+    from scan_receipts.outline import active_viewport
 
     best, brightest = None, -1.0
     for frame in iter_frames(root):

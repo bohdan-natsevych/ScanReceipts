@@ -1,4 +1,4 @@
-"""Shared helpers for replaying recorded capture sessions off-line.
+r"""Shared helpers for replaying recorded capture sessions off-line.
 
 Recordings live under %LOCALAPPDATA%\ScanReceipts\Videos\<date>\<session-uuid>
 and hold segment_*.avi plus frame_index.jsonl (one JSON object per frame with the
@@ -86,11 +86,11 @@ def iter_frames(root: Path, stride: int = 1) -> Iterator[Frame]:
             capture.release()
 
 
-def build_detector(profile: str = "realtime"):
-    from scan_receipts.config import default_settings
-    from scan_receipts.detection import ReceiptDetector
+def build_detector():
+    from scan_receipts.models import DetectionSettings
+    from scan_receipts.page_capture import PageCapture
 
-    return ReceiptDetector(default_settings().detection, profile=profile)
+    return PageCapture(DetectionSettings())
 
 
 def replay(root: Path, stride: int = 1, detector=None, on_frame=None):

@@ -16,17 +16,16 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtGui import QImage
 
-from .camera import FrameSource, LowLightMonitor, SceneSettler, SegmentedRecorder
-from .detection import ReceiptDetector
+from .camera import CameraTuner, FrameSource, SegmentedRecorder
 from .models import (
     CaptureCandidate,
     DetectionMetrics,
-    DetectionSettings,
     DetectorState,
     FramePacket,
     ManualCaptureRequest,
     OutputSettings,
 )
+from .page_capture import PageCapture
 from .processing import ReceiptProcessor, region_pixels
 from .update import (
     ReleaseInfo,
@@ -211,10 +210,13 @@ class DetectionWorker(QObject):
     # preview and drop every receipt in silence; end the session instead.
     MAX_CONSECUTIVE_FAILURES = 10
 
-    def __init__(self, detector: ReceiptDetector, debug_overlay: bool) -> None:
+    def __init__(self, detector: PageCapture, debug_overlay: bool) -> None:
         super().__init__()
         self.detector = detector
         self.debug_overlay = debug_overlay
+        # Latest reading, polled by the capture thread: it owns the camera and
+        # is the only one that may change its controls.
+        self.latest = DetectionMetrics()
         self._queue: queue.Queue[FramePacket | object | None] = queue.Queue(maxsize=4)
         self._pause_requested = threading.Event()
         # CURSOR: the capture loop polls this instead of receiving a signal; it
@@ -326,6 +328,7 @@ class DetectionWorker(QObject):
             if metrics.timestamp > analyzed_at:
                 analyzed_at = metrics.timestamp
                 consecutive_failures = 0
+                self.latest = metrics
             self.metrics_ready.emit(metrics)
             preview = packet.frame.copy()
             if self.debug_overlay:
@@ -352,13 +355,13 @@ class CaptureWorker(QObject):
     opened = Signal(object)
     ended = Signal(bool, str)
     recording_warning = Signal(str)
-    low_light = Signal(str)
+    camera_notice = Signal(str)
     manual_capture_ready = Signal(object)
 
     def __init__(
         self,
         source: FrameSource,
-        detector: ReceiptDetector,
+        detector: PageCapture,
         debug_overlay: bool,
         recording_folder: Path | None,
         initial_packets: list[FramePacket] | None = None,
@@ -397,8 +400,7 @@ class CaptureWorker(QObject):
         outcome: tuple[bool, str] | None = None
         try:
             self.source.open()
-            settler = SceneSettler(self.source)
-            low_light_monitor = LowLightMonitor()
+            tuner = CameraTuner(self.source)
             if self.recording_folder is not None and not self.source.is_replay:
                 recorder = SegmentedRecorder(self.recording_folder, self.source.fps)
             self.opened.emit(self.source.capabilities())
@@ -455,30 +457,9 @@ class CaptureWorker(QObject):
                         self.recording_warning.emit(str(error))
                         recorder.close()
                         recorder = None
-                if not settler.observe(packet):
-                    metrics = DetectionMetrics(
-                        timestamp=packet.timestamp,
-                        state=DetectorState.SETTLING,
-                        message="Camera settling before lock",
-                    )
-                    preview = packet.frame.copy()
-                    if self.debug_overlay:
-                        self._draw_overlay(preview, metrics)
-                    self.metrics_ready.emit(metrics)
-                    self.preview_ready.emit(frame_to_qimage(preview))
-                    continue
-                # CURSOR: only judge brightness after the settler has locked, so
-                # auto-exposure convergence is never mistaken for a dark scene.
-                if not self.source.is_replay and low_light_monitor.observe(packet):
-                    if self.source.boost_low_light():
-                        self.low_light.emit(
-                            "Scene is dark - camera gain raised. "
-                            "Add light if captures stay dim."
-                        )
-                    else:
-                        self.low_light.emit(
-                            "Scene is dark - add light if captures stay dim."
-                        )
+                notice = tuner.observe(self._detection.latest)
+                if notice is not None:
+                    self.camera_notice.emit(notice)
                 packet = FramePacket(
                     packet.timestamp, packet.frame, index=self._frame_index
                 )
@@ -569,15 +550,14 @@ class CaptureWorker(QObject):
 
     @staticmethod
     def _draw_overlay(frame: np.ndarray, metrics: DetectionMetrics) -> None:
-        if metrics.corners is not None:
-            cv2.polylines(
-                frame, [np.asarray(metrics.corners, np.int32)], True, (30, 220, 80), 3
-            )
+        if metrics.region is not None:
+            x, y, width, height = metrics.region
+            cv2.rectangle(frame, (x, y), (x + width, y + height), (30, 220, 80), 3)
         lines = [
             metrics.state.value,
-            f"Motion {metrics.motion:.3f}  Stable {'YES' if metrics.motion < 0.035 else 'NO'}",
-            f"Sharp {metrics.sharpness:.0f}  Boundary {metrics.boundary_confidence:.2f}",
-            f"Visibility {metrics.visibility:.2f}  Score {metrics.score:.2f}",
+            metrics.message,
+            f"Motion {metrics.motion:.3f}  Sharp {metrics.sharpness:.0f}",
+            f"Page {metrics.page_share:.0%}  Paper {metrics.paper_level:.0f}",
         ]
         for index, line in enumerate(lines):
             y = 30 + index * 27
@@ -617,13 +597,11 @@ class ProcessingWorker(QObject):
         processor: ReceiptProcessor,
         session_id: str,
         settings: OutputSettings,
-        detection: DetectionSettings | None = None,
     ) -> None:
         super().__init__()
         self.processor = processor
         self.session_id = session_id
         self.settings = settings
-        self.detection = detection
         self._queue: queue.Queue[
             CaptureCandidate | ManualCaptureRequest | None
         ] = queue.Queue()
@@ -659,7 +637,7 @@ class ProcessingWorker(QObject):
                     continue
                 if isinstance(item, ManualCaptureRequest):
                     record = self.processor.save_manual(
-                        self.session_id, item, self.settings, self.detection
+                        self.session_id, item, self.settings
                     )
                 else:
                     record = self.processor.save_candidate(

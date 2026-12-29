@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import sqlite3
 import sys
 import threading
+from contextlib import closing
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -26,13 +28,13 @@ def test_settings_round_trip(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / "settings.json")
     settings = configured(tmp_path)
     settings.output.jpeg_quality = 87
-    settings.detection.exclusion_rect = (0.0, 0.0, 0.1, 0.2)
+    settings.detection.motion_limit = 0.2
     store.save(settings)
 
     loaded = store.load()
 
     assert loaded.output.jpeg_quality == 87
-    assert loaded.detection.exclusion_rect == (0.0, 0.0, 0.1, 0.2)
+    assert loaded.detection.motion_limit == 0.2
 
 
 def test_sessions_get_unique_folders_and_interrupted_sessions_recover(
@@ -115,7 +117,7 @@ def test_review_flag_defaults_off_and_round_trips(tmp_path: Path) -> None:
     session = repository.create_session("Test camera", configured(tmp_path))
     folder = Path(session.receipt_folder)
     receipt = repository.add_receipt(
-        session.id, 1, 0.0, folder / "Receipt_0001.jpg", folder / "Receipt_0001.png", 1
+        session.id, 1, 0.0, folder / "Receipt_0001.jpg", folder / "Receipt_0001.png"
     )
 
     assert receipt.review_flag is False
@@ -124,6 +126,25 @@ def test_review_flag_defaults_off_and_round_trips(tmp_path: Path) -> None:
     assert repository.get_receipt(receipt.id).review_flag is True
 
     repository.set_review_flag(receipt.id, False)
+
+def test_a_database_with_a_column_the_app_no_longer_uses_still_opens(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "history.sqlite3"
+    Repository(database)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("ALTER TABLE receipts ADD COLUMN retired TEXT NOT NULL DEFAULT ''")
+        db.commit()
+    repository = Repository(database)
+    session = repository.create_session("Replay", configured(tmp_path))
+    folder = Path(session.receipt_folder)
+
+    receipt = repository.add_receipt(
+        session.id, 1, 0.0, folder / "Receipt_0001.jpg", folder / "Receipt_0001.png"
+    )
+
+    assert repository.list_receipts(session.id) == [receipt]
+
 
 def test_logging_writes_to_a_rotating_file_capped_at_ten_fifty_megabyte_files(
     tmp_path: Path, monkeypatch

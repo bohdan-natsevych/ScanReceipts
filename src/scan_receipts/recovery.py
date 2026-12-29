@@ -22,11 +22,6 @@ from PySide6.QtWidgets import (
 )
 
 from .database import Repository
-from .detection import (
-    ReceiptDetector,
-    difference_hash,
-    perspective_crop,
-)
 from .models import (
     AppSettings,
     CaptureCandidate,
@@ -34,6 +29,7 @@ from .models import (
     ReceiptRecord,
     SessionRecord,
 )
+from .page_capture import PageCapture
 from .processing import ReceiptProcessor
 from .workers import frame_to_qimage
 
@@ -45,7 +41,6 @@ log = logging.getLogger(__name__)
 
 def matches_existing_capture(
     candidate: CaptureCandidate,
-    existing_hashes: list[int],
     existing_timestamps: list[float],
 ) -> bool:
     """Match only the same point in the recording, never hash alone.
@@ -55,7 +50,6 @@ def matches_existing_capture(
     it impossible for the user to recover or review it. Possible visual
     duplicates are deliberately retained and surfaced by the duplicate deck.
     """
-    del existing_hashes
     return any(
         abs(candidate.timestamp - timestamp) <= SAME_PRESENTATION_SECONDS
         for timestamp in existing_timestamps
@@ -258,20 +252,9 @@ class VideoViewerDialog(QDialog):
     def capture_current(self) -> None:
         if self.current_frame is None:
             return
-        detector = ReceiptDetector(self.settings.detection, profile="offline")
-        corners, confidence = detector.detect_document(self.current_frame)
-        sample = (
-            self.current_frame
-            if corners is None
-            else perspective_crop(self.current_frame, corners)
-        )
         candidate = CaptureCandidate(
             timestamp=self.timeline.timestamp(self.position),
             frame=self.current_frame.copy(),
-            corners=corners,
-            boundary_confidence=confidence,
-            score=1.0,
-            content_hash=difference_hash(sample),
         )
         try:
             receipt = ReceiptProcessor(self.repository).save_candidate(
@@ -296,19 +279,17 @@ class OfflineRecoveryWorker(QObject):
         self,
         timeline: VideoTimeline,
         settings: AppSettings,
-        existing_hashes: list[int],
         existing_timestamps: list[float],
     ) -> None:
         super().__init__()
         self.timeline = timeline
         self.settings = settings
-        self.existing_hashes = existing_hashes
         self.existing_timestamps = existing_timestamps
         self.cancelled = False
 
     @Slot()
     def run(self) -> None:
-        detector = ReceiptDetector(self.settings.detection, profile="offline")
+        detector = PageCapture(self.settings.detection)
         candidates: list[CaptureCandidate] = []
         try:
             index = 0
@@ -322,12 +303,7 @@ class OfflineRecoveryWorker(QObject):
                         FramePacket(self.timeline.timestamp(index), frame)
                     )
                     if candidate is not None and not matches_existing_capture(
-                        candidate,
-                        [
-                            *self.existing_hashes,
-                            *(item.content_hash for item in candidates),
-                        ],
-                        self.existing_timestamps,
+                        candidate, self.existing_timestamps
                     ):
                         candidates.append(candidate)
                     if index % 30 == 0:
@@ -338,12 +314,7 @@ class OfflineRecoveryWorker(QObject):
                     break
             for final_candidate in detector.flush_all():
                 if not matches_existing_capture(
-                    final_candidate,
-                    [
-                        *self.existing_hashes,
-                        *(item.content_hash for item in candidates),
-                    ],
-                    self.existing_timestamps,
+                    final_candidate, self.existing_timestamps
                 ):
                     candidates.append(final_candidate)
             log.info("Offline recovery found %d candidate(s)", len(candidates))
@@ -394,15 +365,9 @@ class RecoveryDialog(QDialog):
         layout.addLayout(buttons)
         self._thread = QThread(self)
         existing_receipts = repository.list_receipts(session.id)
-        existing_hashes = [
-            int(item.content_hash, 16)
-            for item in existing_receipts
-            if item.content_hash
-        ]
         self._worker = OfflineRecoveryWorker(
             VideoTimeline(session.video_path or ""),
             settings,
-            existing_hashes,
             [item.captured_at for item in existing_receipts],
         )
         self._worker.moveToThread(self._thread)

@@ -8,7 +8,6 @@ from PySide6.QtGui import QImage
 
 from .camera import FrameSource, VideoFileSource
 from .database import Repository
-from .detection import ReceiptDetector
 from .models import (
     AppSettings,
     CaptureCandidate,
@@ -18,6 +17,7 @@ from .models import (
     SessionRecord,
     SessionStatus,
 )
+from .page_capture import PageCapture
 from .processing import ReceiptProcessor
 from .workers import CaptureWorker, ProcessingWorker
 
@@ -98,13 +98,13 @@ class SessionController(QObject):
             raise RuntimeError("No session was allocated")
         processor = ReceiptProcessor(self.repository)
         self._processing = ProcessingWorker(
-            processor, self.session.id, self.settings.output, self.settings.detection
+            processor, self.session.id, self.settings.output
         )
         self._processing.receipt_saved.connect(self._on_receipt_saved)
         self._processing.failed.connect(self._on_processing_error)
         self._processing.drained.connect(self._on_drained)
 
-        detector = ReceiptDetector(self.settings.detection, profile="realtime")
+        detector = PageCapture(self.settings.detection)
         recording_folder = (
             Path(self.session.video_path)
             if self.session.video_path and not isinstance(source, VideoFileSource)
@@ -126,7 +126,7 @@ class SessionController(QObject):
         worker.opened.connect(self._on_opened)
         worker.recording_warning.connect(self._on_recording_warning)
         worker.manual_capture_ready.connect(self._on_manual_capture)
-        worker.low_light.connect(self.notice.emit)
+        worker.camera_notice.connect(self.notice.emit)
         worker.ended.connect(self._on_source_ended)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._capture_stopped)
@@ -192,8 +192,8 @@ class SessionController(QObject):
             "candidate_selected",
             {
                 "timestamp": candidate.timestamp,
-                "score": candidate.score,
-                "boundary_confidence": candidate.boundary_confidence,
+                "region": candidate.region,
+                "quality_flag": candidate.quality_flag,
             },
         )
         self._processing.enqueue(candidate)
@@ -246,7 +246,8 @@ class SessionController(QObject):
                     "state": metrics.state.value,
                     "motion": metrics.motion,
                     "sharpness": metrics.sharpness,
-                    "boundary": metrics.boundary_confidence,
+                    "page_share": metrics.page_share,
+                    "message": metrics.message,
                 },
             )
             self._last_state = metrics.state

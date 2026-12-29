@@ -9,8 +9,6 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, ClassVar
 
-import numpy as np
-
 try:
     import cv2
 except (
@@ -18,7 +16,14 @@ except (
 ):  # A clear startup error is preferable to an obscure attribute error.
     cv2 = None  # type: ignore[assignment]
 
-from .models import AppSettings, CameraCapability, CameraDescriptor, FramePacket
+from .models import (
+    AppSettings,
+    CameraCapability,
+    CameraDescriptor,
+    DetectionMetrics,
+    DetectorState,
+    FramePacket,
+)
 
 log = logging.getLogger(__name__)
 
@@ -60,90 +65,66 @@ class FrameSource(ABC):
 
     # CURSOR: optional hardware hooks, not abstract - sources without camera
     # controls (replay, video file) inherit the no-op deliberately.
-    def lock_after_settle(self) -> None:  # noqa: B027
-        """Lock auto controls once the scene has settled; default no-op."""
+    def lock_controls(self) -> None:  # noqa: B027
+        """Hold focus, exposure and white balance where they are; default no-op."""
 
     def boost_low_light(self) -> bool:
-        """Respond to a persistently dark scene. True when the camera was changed."""
+        """Brighten a receipt that is too dark. True when the camera was changed."""
+        return False
+
+    def lower_exposure(self) -> bool:
+        """Darken the picture by one step. False when it cannot go any darker."""
         return False
 
 
-class SceneSettler:
-    """Let AF/AE/AWB converge at session start, then lock them (CAM-5/CAM-6)."""
+class CameraTuner:
+    """Set exposure and focus from the first receipts, then lock them.
 
-    def __init__(
-        self, source: FrameSource, timeout: float = 3.0, quiet_seconds: float = 1.0
-    ) -> None:
+    The empty desk is no guide to either: a lens cannot focus on bare black, and
+    exposing for it washes the paper out.
+    """
+
+    STEP_SECONDS = 0.3
+    OVEREXPOSED_SHARE = 0.02
+    DARK_PAPER = 70.0
+
+    def __init__(self, source: FrameSource) -> None:
         self.source = source
-        self.timeout = timeout
-        self.quiet_seconds = quiet_seconds
-        self._history: list[tuple[float, float, float]] = []
-        self._started: float | None = None
-        self._done = source.is_replay
+        self._locked = False
+        self._boosted = False
+        self._darkest = False
+        self._last_step = -math.inf
 
-    @property
-    def settled(self) -> bool:
-        return self._done
-
-    def observe(self, packet) -> bool:
-        if self._done:
-            return True
-        require_opencv()
-        now = packet.timestamp
-        if self._started is None:
-            self._started = now
-        gray = cv2.cvtColor(
-            cv2.resize(packet.frame, (320, 240), interpolation=cv2.INTER_AREA),
-            cv2.COLOR_BGR2GRAY,
-        )
-        luma = float(np.median(gray))
-        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        self._history.append((now, luma, sharpness))
-        self._history = [
-            item for item in self._history if item[0] >= now - self.quiet_seconds
-        ]
-        quiet = False
-        if len(self._history) >= 4 and (
-            self._history[-1][0] - self._history[0][0] >= self.quiet_seconds * 0.9
+    def observe(self, metrics: DetectionMetrics) -> str | None:
+        """React to one reading of the page; returns a notice for the operator."""
+        if self.source.is_replay or metrics.state not in (
+            DetectorState.SETTLING,
+            DetectorState.CAPTURED,
         ):
-            lumas = [item[1] for item in self._history]
-            sharps = [item[2] for item in self._history]
-            luma_spread = (max(lumas) - min(lumas)) / max(1.0, max(lumas))
-            sharp_spread = (max(sharps) - min(sharps)) / max(1.0, max(sharps))
-            quiet = luma_spread <= 0.05 and sharp_spread <= 0.15
-        if quiet or now - self._started >= self.timeout:
-            self.source.lock_after_settle()
-            self._done = True
-        return self._done
+            return None
+        if metrics.overexposed > self.OVEREXPOSED_SHARE:
+            return self._turn_down(metrics.timestamp)
+        if metrics.state != DetectorState.CAPTURED:
+            return None
+        if metrics.paper_level < self.DARK_PAPER and not self._boosted:
+            self._boosted = True
+            if self.source.boost_low_light():
+                return "The receipt is dark - camera brightness raised."
+            return "The receipt is dark - add light if photos stay dim."
+        if not self._locked:
+            self._locked = True
+            log.info("Locking the camera controls on the first receipt")
+            self.source.lock_controls()
+        return None
 
-
-class LowLightMonitor:
-    """Detect a persistently dark scene and trigger a one-time response (CAM-8)."""
-
-    def __init__(
-        self, threshold: float = 60.0, checks: int = 3, interval: float = 1.0
-    ) -> None:
-        self.threshold = threshold
-        self.checks = checks
-        self.interval = interval
-        self._dark_streak = 0
-        self._last_check = -1e9
-        self._triggered = False
-
-    def observe(self, packet) -> bool:
-        if self._triggered or packet.timestamp - self._last_check < self.interval:
-            return False
-        self._last_check = packet.timestamp
-        sampled = packet.frame[::8, ::8]
-        luma = float(np.median(sampled))
-        if luma < self.threshold:
-            self._dark_streak += 1
-        else:
-            self._dark_streak = 0
-        if self._dark_streak >= self.checks:
-            self._triggered = True
-            return True
-        return False
+    def _turn_down(self, now: float) -> str | None:
+        if self._darkest or now - self._last_step < self.STEP_SECONDS:
+            return None
+        self._last_step = now
+        if self.source.lower_exposure():
+            return None
+        self._darkest = True
+        return "The receipt is washed out - move the lamp aside or dim it."
 
 
 def require_opencv() -> None:
@@ -186,6 +167,7 @@ class OpenCVSource(FrameSource):
         self._meter = FrameRateMeter()
         self._reported_fps = 0.0
         self._delivered_format = "unknown"
+        self._exposure: int | None = None
 
     def open(self) -> None:
         require_opencv()
@@ -210,6 +192,7 @@ class OpenCVSource(FrameSource):
             log.error("Could not open %s", self.descriptor.name)
             raise CameraError(f"Could not open {self.descriptor.name}")
         self._capture = capture
+        self._exposure = None
         self._opened_at = time.monotonic()
         self._reported_fps = float(capture.get(cv2.CAP_PROP_FPS))
         self._delivered_format = _fourcc_name(capture.get(cv2.CAP_PROP_FOURCC))
@@ -273,7 +256,7 @@ class OpenCVSource(FrameSource):
             if property_name and hasattr(cv2, property_name):
                 self._capture.set(getattr(cv2, property_name), value)
 
-    def lock_after_settle(self) -> None:
+    def lock_controls(self) -> None:
         if self._capture is None:
             return
         if self.settings.focus_lock and hasattr(cv2, "CAP_PROP_AUTOFOCUS"):
@@ -294,13 +277,7 @@ class OpenCVSource(FrameSource):
                 self.settings.low_light_mode,
             )
             return False
-        try:
-            from .dshow_controls import control_ranges
-
-            ranges = control_ranges(self.descriptor.name)
-        except Exception:
-            log.debug("DirectShow control ranges unavailable", exc_info=True)
-            ranges = {}
+        ranges = self._control_ranges()
         # CLAUDE CODE: smoothness wins over brightness. An exposure longer than
         # one frame period caps the frame rate (an EC1 webcam fell to 15 fps on
         # auto in a dim room), so exposure is set to the longest that still fits
@@ -311,8 +288,7 @@ class OpenCVSource(FrameSource):
         exposure = ranges.get("exposure")
         if exposure is not None:
             target = min(exposure.maximum, _exposure_ceiling(fps))
-            self._capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-            self._capture.set(cv2.CAP_PROP_EXPOSURE, float(target))
+            self._set_exposure(target)
             log.info(
                 "%s exposure fixed at %s, the longest that keeps %.0f fps",
                 self.descriptor.name,
@@ -332,6 +308,39 @@ class OpenCVSource(FrameSource):
             )
             return False
         return True
+
+    def lower_exposure(self) -> bool:
+        if self._capture is None:
+            return False
+        exposure = self._control_ranges().get("exposure")
+        if exposure is None:
+            log.info("%s exposes no exposure control", self.descriptor.name)
+            return False
+        # The value auto exposure chose cannot be read back, so the first step
+        # starts from the longest exposure that keeps the frame rate.
+        current = self._exposure
+        if current is None:
+            fps = self._reported_fps or self.settings.camera_fps
+            current = min(exposure.maximum, _exposure_ceiling(fps))
+        if current <= exposure.minimum:
+            return False
+        self._set_exposure(current - 1)
+        log.info("%s exposure lowered to %s", self.descriptor.name, current - 1)
+        return True
+
+    def _set_exposure(self, value: int) -> None:
+        self._capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        self._capture.set(cv2.CAP_PROP_EXPOSURE, float(value))
+        self._exposure = value
+
+    def _control_ranges(self) -> dict[str, Any]:
+        try:
+            from .dshow_controls import control_ranges
+
+            return control_ranges(self.descriptor.name)
+        except Exception:
+            log.debug("DirectShow control ranges unavailable", exc_info=True)
+            return {}
 
     def read(self) -> FramePacket | None:
         if self._capture is None:

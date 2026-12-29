@@ -1,9 +1,9 @@
 # Scan Receipts
 
-A local Windows desktop application that watches a camera, finds stable receipts,
-selects the best recent frame, corrects/crops it, and saves one QuickBooks-ready
-image per receipt. Recorded video files use the identical capture and detection
-pipeline, which makes repeatable testing possible without a camera.
+A local Windows desktop application that watches a fixed camera, notices when a
+receipt lies still on the desk, and saves one sharp, QuickBooks-ready photo of the
+whole view per receipt. Recorded video files use the identical capture pipeline,
+which makes repeatable testing possible without a camera.
 
 ## Install
 
@@ -81,17 +81,29 @@ Dumps land in `%LOCALAPPDATA%\ScanReceipts\dumps` (minidumps, a few MB each).
 `.\tools\debug\collect-crash.ps1` gathers the Windows-side records into one file
 to send.
 
-## Detection workflow
+## Capture workflow
 
-Start a session, put one receipt under the selected camera, and hold it reasonably
-steady. The status changes from motion/settling to captured and the counter
-increments. Replace it immediately; processing happens on a separate worker.
-Stop the session to drain pending work, review/edit each result, then explicitly
-confirm the session successful.
+The camera has to be fixed above the desk; a phone or webcam on a stand works, a
+phone held in the hand does not.
 
-The live diagnostics overlay is intentionally enabled by default. Camera and
-lighting setups vary, so motion, stability, sharpness, boundary confidence, and
-the detector state remain visible and thresholds can be tuned in Settings.
+1. Clear the desk and start a session. The status changes from **CLEAR THE DESK**
+   to **READY FOR A RECEIPT** within about a second.
+2. Lay a receipt down and take the hand away. A sound says the photo is taken.
+3. Remove it, lay the next one on top, or flip a stapled page. The photo is saved
+   at that moment, so the counter follows the sound by a step.
+4. Stop the session, review or edit each result, then confirm it successful.
+
+The photo is the whole camera view; cropping is available in review. A hand that
+rests on the receipt is replaced by the clean page once it leaves. When the
+status says the receipt runs off an edge, that part is not in the photo: raise the
+camera or move the receipt.
+
+If the camera is bumped or the light changes, clear the desk for a second so the
+app can learn it again. Focus, exposure and white balance are set on the first
+receipt and then locked; a washed-out receipt turns the exposure down.
+
+The diagnostics overlay is on by default. **Stable seconds** and **Movement
+limit** in Settings tune how still the view has to be.
 
 ## Camera formats
 
@@ -122,9 +134,9 @@ uv run python tools\camera_spike.py --output camera_spike_report.json
 ```
 
 Use **Video file...** to replay each reference-corpus recording through the same
-detector. **Thorough Recovery Pass** runs that detector with its full-resolution
-offline profile and presents possible missing receipts for explicit acceptance
-or rejection; it never auto-adds uncertain results.
+capture logic. **Thorough Recovery Pass** runs it over the whole recording and
+presents possible missing receipts for explicit acceptance or rejection; it never
+adds anything by itself.
 
 ## Releasing
 

@@ -1,8 +1,8 @@
 """Print per-frame detector state over a time window of a recording.
 
 This is the workhorse for "why was nothing captured here?" questions: it shows the
-gate values (motion, content weight, visibility, boundary confidence) alongside the
-internal plateau/pending bookkeeping for every fed frame.
+readings the capture rule decides on (motion, share of the view covered, sharpness,
+paper brightness) and what it told the operator, for every fed frame.
 
     python tools/debug/trace_session.py 92495b7e --from 20 --to 34
     python tools/debug/trace_session.py 92495b7e --from 64 --to 80 --stride 2
@@ -23,20 +23,15 @@ def main() -> None:
     parser.add_argument("--stride", type=int, default=1)
     args = parser.parse_args()
 
-    def on_frame(frame, metrics, candidate, detector) -> None:
+    def on_frame(frame, metrics, candidate, _detector) -> None:
         if not args.start <= frame.offset <= args.end:
             return
-        pending = detector._pending_window
-        pending_text = f"{pending[0]:.1f}-{pending[1]:.1f}" if pending else "-"
-        stable = detector._stable_since
         print(
-            f"{frame.offset:6.2f} {metrics.state.value:22s}"
-            f" motion={metrics.motion:5.3f} content={metrics.content_score:4.2f}"
-            f" vis={metrics.visibility:5.3f} conf={metrics.boundary_confidence:4.2f}"
-            f" iou={metrics.quad_iou:4.2f} occl={int(metrics.occluded)}"
-            f" stable={'-' if stable is None else f'{stable - frame.timestamp + frame.offset:.1f}'}"
-            f" pend={pending_text} hashes={len(detector._recent_hashes)}"
-            f" cand={'YES' if candidate is not None else ''} {metrics.message}"
+            f"{frame.offset:6.2f} {metrics.state.value:20s}"
+            f" motion={metrics.motion:5.3f} page={metrics.page_share:4.2f}"
+            f" sharp={metrics.sharpness:6.0f} paper={metrics.paper_level:3.0f}"
+            f" blown={metrics.overexposed:4.2f} photos={metrics.photos}"
+            f" saved={'YES' if candidate is not None else '-'} {metrics.message}"
         )
 
     started_at, candidates = replay(

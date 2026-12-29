@@ -17,24 +17,24 @@ from PIL import Image
 from send2trash import send2trash
 
 from .database import Repository
-from .detection import (
-    ReceiptDetector,
-    difference_hash,
-    hamming_distance,
-    likely_same_receipt,
-    order_corners,
-    perceptual_hash,
-    perspective_crop,
-)
+from .matching import ReceiptPrint, same_receipt
 from .models import (
     CaptureCandidate,
-    DetectionSettings,
     ManualCaptureRequest,
     OutputSettings,
     ReceiptRecord,
 )
+from .outline import (
+    THOROUGH_WIDTH,
+    find_outline,
+    order_corners,
+    perspective_crop,
+)
 
 log = logging.getLogger(__name__)
+
+# Bits of the 1024-bit content hash that may differ between two photos of one
+# receipt that was not moved. Different receipts differ by 370 and more.
 
 
 def _expanded_corners(
@@ -68,9 +68,7 @@ def process_image(
         if not manual_corners and boundary_confidence < 0.70:
             # CURSOR: low confidence -> try to recover the full outer paper
             # and keep extra background rather than risk cutting content (DET-7).
-            outer, _confidence = ReceiptDetector(DetectionSettings()).detect_document(
-                image
-            )
+            outer, _confidence = find_outline(image)
             if outer is not None and cv2.contourArea(outer) > 1.25 * cv2.contourArea(
                 active_corners
             ):
@@ -388,9 +386,35 @@ def combined_sources(receipt: ReceiptRecord) -> list[int]:
     return [int(value) for value in stored.get("combined_from", [])]
 
 
+def _receipt_area(
+    frame: np.ndarray, region: tuple[int, int, int, int] | list[int] | None
+) -> np.ndarray:
+    """The part duplicates are compared on; the desk is alike in every photo."""
+    if region is None:
+        return frame
+    x, y, width, height = region
+    return frame[y : y + height, x : x + width]
+
+
 class ReceiptProcessor:
     def __init__(self, repository: Repository) -> None:
         self.repository = repository
+        self._prints: dict[int, ReceiptPrint | None] = {}
+
+    def _print_of(self, receipt: ReceiptRecord) -> ReceiptPrint | None:
+        if receipt.id not in self._prints:
+            original = cv2.imread(receipt.original_path, cv2.IMREAD_COLOR)
+            stored = json.loads(receipt.edit_json or "{}")
+            self._prints[receipt.id] = (
+                None
+                if original is None
+                else ReceiptPrint.of(_receipt_area(original, stored.get("region")))
+            )
+        return self._prints[receipt.id]
+
+    def _same(self, left: ReceiptRecord, right: ReceiptRecord) -> bool:
+        first, second = self._print_of(left), self._print_of(right)
+        return first is not None and second is not None and same_receipt(first, second)
 
     def save_candidate(
         self,
@@ -420,67 +444,30 @@ class ReceiptProcessor:
         atomic_write(processed_path, encoded)
         write_preview(preview_path(original_path), processed)
         priors = self.repository.list_receipts(session_id)
-        duplicate_ids: list[int] = []
-        matched_groups: set[str] = set()
-        for prior in priors:
-            prior_image = cv2.imread(prior.processed_path, cv2.IMREAD_COLOR)
-            structural_match = bool(
-                prior.content_hash
-                and hamming_distance(
-                    int(prior.content_hash, 16), candidate.content_hash
-                )
-                <= 128
-            )
-            visual_match = bool(
-                prior_image is not None and likely_same_receipt(prior_image, processed)
-            )
-            if structural_match or visual_match:
-                duplicate_ids.append(prior.id)
-                if prior.duplicate_group:
-                    matched_groups.add(prior.duplicate_group)
-        # Merge complete existing decks. Reassigning only the directly matched
-        # receipt leaves orphaned one-card "duplicate" groups behind.
-        if matched_groups:
-            duplicate_ids.extend(
-                prior.id for prior in priors if prior.duplicate_group in matched_groups
-            )
-        duplicate_ids = list(dict.fromkeys(duplicate_ids))
-        duplicate_group = (
-            next(iter(matched_groups))
-            if len(matched_groups) == 1
-            else str(uuid.uuid4())
-            if duplicate_ids
-            else None
-        )
         record = self.repository.add_receipt(
             session_id,
             sequence,
             candidate.timestamp,
             processed_path,
             original_path,
-            candidate.content_hash,
             edit_json=json.dumps(
                 {
                     "auto_corners": np.asarray(candidate.corners).tolist()
                     if candidate.corners is not None
                     else None,
                     "boundary_confidence": candidate.boundary_confidence,
+                    "region": candidate.region,
                     **(edits or {}),
                 }
             ),
-            duplicate_group=duplicate_group,
             quality_flag=candidate.quality_flag,
         )
-        if duplicate_group:
-            log.info(
-                "Receipt %s joins duplicate group %s alongside %s",
-                record.id,
-                duplicate_group,
-                duplicate_ids,
-            )
-            self.repository.set_duplicate_group(
-                [*duplicate_ids, record.id], duplicate_group
-            )
+        self._prints[record.id] = ReceiptPrint.of(
+            _receipt_area(candidate.frame, candidate.region)
+        )
+        matched = [prior for prior in priors if self._same(prior, record)]
+        if matched:
+            record = self._join_duplicates(record, matched, priors)
         log.info(
             "Saved %s (id %s)%s",
             record.filename,
@@ -488,6 +475,27 @@ class ReceiptProcessor:
             f" flagged {record.quality_flag}" if record.quality_flag else "",
         )
         return record
+
+    def _join_duplicates(
+        self,
+        record: ReceiptRecord,
+        matched: list[ReceiptRecord],
+        priors: list[ReceiptRecord],
+    ) -> ReceiptRecord:
+        """Put the receipt in one deck with its matches and all their decks."""
+        decks = {prior.duplicate_group for prior in matched if prior.duplicate_group}
+        members = {prior.id for prior in matched} | {
+            prior.id for prior in priors if prior.duplicate_group in decks
+        }
+        group = next(iter(decks)) if len(decks) == 1 else str(uuid.uuid4())
+        log.info(
+            "Receipt %s joins duplicate group %s alongside %s",
+            record.id,
+            group,
+            sorted(members),
+        )
+        self.repository.set_duplicate_group([*sorted(members), record.id], group)
+        return self.repository.get_receipt(record.id)
 
     def combine_receipts(
         self,
@@ -518,7 +526,6 @@ class ReceiptProcessor:
         sheet = compose_grid(
             images, settings.max_width if settings.max_width > 0 else COMBINE_SHEET_WIDTH
         )
-        content_hash = difference_hash(sheet)
         if settings.grayscale:
             sheet = cv2.cvtColor(sheet, cv2.COLOR_BGR2GRAY)
         encoded, extension = encode_output(sheet, settings)
@@ -540,7 +547,6 @@ class ReceiptProcessor:
             max(receipt.captured_at for receipt in receipts),
             processed_path,
             original_path,
-            content_hash,
             edit_json=json.dumps(
                 {
                     "combined_from": [receipt.id for receipt in receipts],
@@ -600,7 +606,6 @@ class ReceiptProcessor:
         session_id: str,
         request: ManualCaptureRequest,
         settings: OutputSettings,
-        detection: DetectionSettings | None = None,
     ) -> ReceiptRecord:
         """Save a user-triggered capture through the automatic pipeline (WF-5).
 
@@ -608,15 +613,12 @@ class ReceiptProcessor:
         perspective-corrected exactly like an automatic capture.
         """
         frame = request.frame
-        detection = detection or DetectionSettings()
         rect = region_pixels(request.region, frame.shape[1], frame.shape[0])
         x, y, width, height = rect
         corners, confidence, from_region = (
             (None, 0.0, False)
             if request.exact_area
-            else self._manual_corners(
-                frame, rect, detection, request.region is not None
-            )
+            else self._manual_corners(frame, rect, request.region is not None)
         )
         edits: dict = {}
         quality_flag = None
@@ -635,18 +637,12 @@ class ReceiptProcessor:
             # over as an edit, so process_image takes its manual branch and its
             # whole-frame recovery cannot crop outside the region the user drew.
             edits = {"corners": corners.tolist()}
-        chosen = (
-            perspective_crop(frame, corners)
-            if corners is not None
-            else frame[y : y + height, x : x + width]
-        )
         candidate = CaptureCandidate(
             timestamp=request.timestamp,
             frame=frame,
+            region=rect,
             corners=corners,
             boundary_confidence=confidence,
-            score=1.0,
-            content_hash=difference_hash(chosen),
             quality_flag=quality_flag,
         )
         return self.save_candidate(session_id, candidate, settings, edits)
@@ -655,22 +651,18 @@ class ReceiptProcessor:
     def _manual_corners(
         frame: np.ndarray,
         rect: tuple[int, int, int, int],
-        detection: DetectionSettings,
         drawn: bool,
     ) -> tuple[np.ndarray | None, float, bool]:
         """Corners for a manual capture, and whether only the region found them.
 
-        CLAUDE CODE: the whole frame is searched first, at the scale the
-        automatic path uses. Detecting inside the cropped selection alone changes
+        CLAUDE CODE: the whole frame is searched first. Detecting inside the cropped selection alone changes
         what the fraction-of-frame thresholds mean in pixels - that is how a
         printed band inside a receipt once outranked the receipt. Whatever is
         found must then fill the drawn area, because a detector that cannot see
         this receipt's outline returns a confident quad around part of it.
         """
         x, y, width, height = rect
-        corners, confidence = ReceiptDetector(
-            detection, profile="realtime"
-        ).detect_document(frame)
+        corners, confidence = find_outline(frame)
         if not drawn:
             # Nothing was drawn to disagree with, so this is an automatic capture
             # that the user asked for by hand.
@@ -681,9 +673,9 @@ class ReceiptProcessor:
             )
         if corners is not None and _fills_region(corners, rect):
             return np.asarray(corners, np.float32), confidence, False
-        corners, confidence = ReceiptDetector(
-            detection, profile="offline"
-        ).detect_document(frame[y : y + height, x : x + width])
+        corners, confidence = find_outline(
+            frame[y : y + height, x : x + width], THOROUGH_WIDTH
+        )
         if corners is None:
             return None, 0.0, False
         corners = np.asarray(corners, np.float32) + np.array([x, y], dtype=np.float32)
@@ -724,26 +716,25 @@ class ReceiptProcessor:
             }
         )
         self._write_result(receipt, original, plain)
-        self.repository.update_receipt_edits(receipt.id, json.dumps({"restored": True}))
+        region = json.loads(receipt.edit_json or "{}").get("region")
+        self.repository.update_receipt_edits(receipt.id, json.dumps({"restored": True, "region": region}))
         return self.repository.get_receipt(receipt.id)
 
     def reprocess_auto(
         self,
         receipt: ReceiptRecord,
         settings: OutputSettings,
-        detection_settings: DetectionSettings | None = None,
     ) -> ReceiptRecord:
         original = cv2.imread(receipt.original_path, cv2.IMREAD_COLOR)
         if original is None:
             raise FileNotFoundError(receipt.original_path)
         stored = json.loads(receipt.edit_json or "{}")
-        corners, confidence = ReceiptDetector(
-            detection_settings or DetectionSettings(), profile="offline"
-        ).detect_document(original)
+        corners, confidence = find_outline(original, THOROUGH_WIDTH)
         if corners is None:
             corners = stored.get("auto_corners")
             confidence = float(stored.get("boundary_confidence", 0.0))
         auto = {
+            "region": stored.get("region"),
             "auto_corners": np.asarray(corners).tolist()
             if corners is not None
             else None,
@@ -761,14 +752,6 @@ class ReceiptProcessor:
 
     def find_duplicate_groups(self, session_id: str) -> int:
         receipts = self.repository.list_receipts(session_id)
-        fingerprints: dict[int, int] = {}
-        images: dict[int, np.ndarray] = {}
-        for receipt in receipts:
-            image = cv2.imread(receipt.processed_path, cv2.IMREAD_COLOR)
-            if image is not None:
-                images[receipt.id] = image
-                fingerprints[receipt.id] = perceptual_hash(image)
-
         parents = {receipt.id: receipt.id for receipt in receipts}
 
         def find(receipt_id: int) -> int:
@@ -784,19 +767,7 @@ class ReceiptProcessor:
 
         for index, left in enumerate(receipts):
             for right in receipts[index + 1 :]:
-                if left.id not in fingerprints or right.id not in fingerprints:
-                    continue
-                left_image = images.get(left.id)
-                right_image = images.get(right.id)
-                if (
-                    left_image is not None
-                    and right_image is not None
-                    and (
-                        hamming_distance(fingerprints[left.id], fingerprints[right.id])
-                        <= 10
-                        or likely_same_receipt(left_image, right_image)
-                    )
-                ):
+                if self._same(left, right):
                     union(left.id, right.id)
 
         groups: dict[int, list[int]] = {}
@@ -809,6 +780,8 @@ class ReceiptProcessor:
             len(duplicates),
             duplicates,
         )
+        # The review page keeps one processor for every session it opens.
+        self._prints.clear()
         self.repository.clear_duplicate_groups(session_id)
         for members in duplicates:
             self.repository.set_duplicate_group(members, str(uuid.uuid4()))

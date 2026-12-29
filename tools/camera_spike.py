@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 
-from scan_receipts.camera import SceneSettler, descriptor_source, enumerate_cameras
+from scan_receipts.camera import descriptor_source, enumerate_cameras
 from scan_receipts.config import default_settings
 
 
@@ -43,22 +43,23 @@ def main() -> int:
             source.open()
             device["opened"] = True
             device["capabilities"] = [asdict(item) for item in source.capabilities()]
-            settler = SceneSettler(source)
-            settled_after = None
+            locked_after = None
             started = time.monotonic()
             deadline = started + args.seconds
             while time.monotonic() < deadline:
                 packet = source.read()
                 if packet is None:
                     continue
-                if settled_after is None and settler.observe(packet):
-                    settled_after = time.monotonic() - started
+                elapsed = time.monotonic() - started
+                if locked_after is None and elapsed >= args.seconds / 2:
+                    source.lock_controls()
+                    locked_after = elapsed
                 gray = cv2.cvtColor(packet.frame, cv2.COLOR_BGR2GRAY)
                 sharpness.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
                 device["frames"] += 1
             device["sharpness_first"] = sharpness[0] if sharpness else None
             device["sharpness_final"] = sharpness[-1] if sharpness else None
-            device["settled_after_seconds"] = settled_after
+            device["locked_after_seconds"] = locked_after
         except Exception as error:
             device["error"] = str(error)
         finally:

@@ -29,10 +29,10 @@ def main() -> None:
     for position, candidate in enumerate(candidates, start=1):
         offset = candidate.timestamp - started_at
         image = candidate.frame
-        if candidate.corners is not None:
-            quad = candidate.corners.astype(np.int32)
+        if candidate.region is not None:
+            x, y, width, height = candidate.region
             image = image.copy()
-            cv2.polylines(image, [quad], True, (0, 255, 255), 3)
+            cv2.rectangle(image, (x, y), (x + width, y + height), (0, 255, 255), 3)
         cv2.imwrite(str(directory / f"{position:02d}_{offset:06.2f}.jpg"), image)
         scale = 300 / max(image.shape[:2])
         cell = cv2.resize(image, None, fx=scale, fy=scale)

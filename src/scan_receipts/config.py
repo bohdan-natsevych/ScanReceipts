@@ -44,10 +44,7 @@ class SettingsStore:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             output = _filtered(OutputSettings, raw.pop("output", {}))
-            detection_raw = raw.pop("detection", {})
-            if isinstance(detection_raw.get("exclusion_rect"), list):
-                detection_raw["exclusion_rect"] = tuple(detection_raw["exclusion_rect"])
-            detection = _filtered(DetectionSettings, detection_raw)
+            detection = _filtered(DetectionSettings, raw.pop("detection", {}))
             loaded = _filtered(AppSettings, raw)
             loaded.output = output
             loaded.detection = detection

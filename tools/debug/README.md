@@ -1,4 +1,4 @@
-# Detector debugging tools
+# Capture debugging tools
 
 Reusable scripts for investigating capture behaviour against recorded sessions.
 Recordings live under `%LOCALAPPDATA%\ScanReceipts\Videos\<date>\<session-uuid>`;
@@ -20,7 +20,7 @@ python tools/debug/image_grid.py "$env:USERPROFILE/Documents/Receipts/2026-09-01
 | `score_corpus.py` | Is this change net positive across every labelled session? |
 | `segment_timeline.py` | Where are the settled presentations, so I can label them? |
 | `replay_session.py` | Which candidates does a recording produce, and when? |
-| `trace_session.py` | Which gate rejected a frame the detector should have kept? |
+| `trace_session.py` | What did the capture rule read on each frame, and what did it decide? |
 | `contact_sheet.py` | What was actually presented to the camera in this window? |
 | `image_grid.py` | What did a live run save, compared to the recording? |
 | `session_replay.py` | Shared library: session lookup, frame iteration, replay loop. |
@@ -28,9 +28,9 @@ python tools/debug/image_grid.py "$env:USERPROFILE/Documents/Receipts/2026-09-01
 `replay_session.py` mirrors what `tests/test_recorded_sessions.py` asserts, so use it
 to derive expected windows before writing or changing a session test.
 
-## Scoring a detection change
+## Scoring a capture change
 
-`score_corpus.py` is the one to run before and after touching detection. It replays
+`score_corpus.py` is the one to run before and after touching capture. It replays
 every labelled recording and prints, per session and in total, how many of the
 presented receipts reached review (`recall`), how many second copies of one receipt
 came with them (`dup`), how many captures matched no receipt at all (`stray`), and how

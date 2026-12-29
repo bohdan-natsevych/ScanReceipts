@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
 from typing import Any
 
 
@@ -20,11 +19,11 @@ class SessionStatus(StrEnum):
 
 
 class DetectorState(StrEnum):
-    READY = "READY"
-    MOTION = "FLIPPING - MOTION"
-    SETTLING = "NEW RECEIPT - SETTLING"
-    CAPTURED = "CAPTURED"
-    NO_DOCUMENT = "READY - NO RECEIPT"
+    LEARNING = "CLEAR THE DESK"
+    READY = "READY FOR A RECEIPT"
+    MOTION = "MOVING"
+    SETTLING = "HOLD STILL"
+    CAPTURED = "PHOTO TAKEN"
     MANUAL = "MANUAL ONLY - AUTO OFF"
 
 
@@ -53,19 +52,10 @@ class OutputSettings:
 
 @dataclass(slots=True)
 class DetectionSettings:
-    analysis_width: int = 800
-    buffer_seconds: int = 15
-    full_resolution_seconds: float = 3.0
-    compressed_buffer_seconds: float = 20.0
     target_analysis_fps: float = 15.0
     stable_seconds: float = 0.30
-    minimum_capture_interval: float = 1.25
-    motion_threshold: float = 0.24
-    content_change_threshold: int = 128
-    long_transition_seconds: float = 0.5
-    quad_stability_iou: float = 0.80
-    min_document_area: float = 0.015
-    exclusion_rect: tuple[float, float, float, float] | None = None
+    # Changed area as a share of the page; more than this counts as movement.
+    motion_limit: float = 0.15
 
 
 @dataclass(slots=True)
@@ -120,7 +110,6 @@ class CameraCapability:
 class FramePacket:
     timestamp: float
     frame: Any
-    analysis: Any | None = None
     index: int = -1
 
 
@@ -138,20 +127,16 @@ class ManualCaptureRequest:
 @dataclass(slots=True)
 class DetectionMetrics:
     timestamp: float = 0.0
-    state: DetectorState = DetectorState.READY
+    state: DetectorState = DetectorState.LEARNING
     motion: float = 0.0
     sharpness: float = 0.0
-    boundary_confidence: float = 0.0
-    visibility: float = 0.0
-    clipping: float = 0.0
-    score: float = 0.0
-    content_score: float = 0.0
-    quad_iou: float = 1.0
-    occluded: bool = False
-    skin: float = 0.0
-    focus_settled: bool = True
-    corners: Any | None = None
-    content_hash: int | None = None
+    page_share: float = 0.0
+    paper_level: float = 0.0
+    overexposed: float = 0.0
+    region: tuple[int, int, int, int] | None = None
+    cut_off: tuple[str, ...] = ()
+    # Pages photographed so far; goes up once for each new one.
+    photos: int = 0
     message: str = ""
 
 
@@ -159,10 +144,11 @@ class DetectionMetrics:
 class CaptureCandidate:
     timestamp: float
     frame: Any
-    corners: Any | None
-    boundary_confidence: float
-    score: float
-    content_hash: int
+    # Bounding box of the receipt in the frame, as (x, y, width, height).
+    region: tuple[int, int, int, int] | None = None
+    # Outline to straighten the receipt to; only manual capture looks for one.
+    corners: Any | None = None
+    boundary_confidence: float = 0.0
     quality_flag: str | None = None
 
 
@@ -190,15 +176,8 @@ class ReceiptRecord:
     original_path: str
     processed_path: str
     edit_json: str
-    content_hash: str
     duplicate_group: str | None
     deleted: bool
     quality_flag: str | None = None
     review_flag: bool = False
     combined_into: int | None = None
-
-
-def ensure_parent(path: str | Path) -> Path:
-    resolved = Path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    return resolved

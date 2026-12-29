@@ -1,0 +1,19 @@
+{
+  "session": "Session_013",
+  "recording": "2026-12-28/4b1dff5b-c833-45f7-8f66-41f18e08c0db",
+  "stride": 1,
+  "notes": "Each window is the time a receipt lies still with no hand in view, so a capture inside it is a clean photo. The desk is empty between receipts.",
+  "expected": [
+    {"id": "r01", "window": [7.28, 9.33], "note": "Shell receipt A"},
+    {"id": "r02", "window": [12.77, 14.11], "note": "Shell receipt B"},
+    {"id": "r03", "window": [16.84, 18.13], "note": "Shell receipt C"},
+    {"id": "r04", "window": [21.92, 22.89], "note": "Shell receipt D"},
+    {"id": "r05", "window": [26.34, 27.58], "note": "Shell receipt E"},
+    {"id": "r06", "window": [30.58, 31.61], "note": "Shell receipt F"},
+    {"id": "r07", "window": [34.08, 35.22], "note": "Shell receipt G"},
+    {"id": "r08", "window": [38.24, 39.64], "note": "Shell receipt H"},
+    {"id": "r09", "window": [43.02, 43.91], "note": "Shell receipt I"},
+    {"id": "r10", "window": [46.89, 47.83], "note": "Shell receipt J"},
+    {"id": "r11", "window": [50.64, 51.8], "note": "Shell receipt K"}
+  ]
+}
